@@ -2,6 +2,11 @@
 
 # 🎭 Playwright driver for Capybara
 
+> This is Playbypoint's copy of [YusukeIwaki/capybara-playwright-driver](https://github.com/YusukeIwaki/capybara-playwright-driver). The branch `pbp-0.5.7` is version 0.5.7 plus one change: fewer messages to the browser.
+>
+> * The driver asked Playwright whether an element was enabled before each read of it, only to learn whether it was still in the page. The script that reads the element now checks that too.
+> * A query now learns in one message which of the elements it found are visible, as Capybara's Selenium driver does. Before, it asked for each element.
+
 Make it easy to introduce Playwright into your Rails application.
 
 ```ruby

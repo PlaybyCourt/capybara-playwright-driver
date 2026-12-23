@@ -67,8 +67,62 @@ module Capybara
     #   selenium:   https://github.com/teamcapybara/capybara/blob/master/lib/capybara/selenium/node.rb
     #   apparition: https://github.com/twalpole/apparition/blob/master/lib/capybara/apparition/node.rb
     class Node < ::Capybara::Driver::Node
-      def initialize(driver, internal_logger, page, element)
-        super(driver, element)
+      # If it is an area element, checks the visibility of the relevant image.
+      VISIBLE_SCRIPT = <<~JAVASCRIPT.chomp.freeze
+      function(el) {
+        if (el.tagName == 'AREA'){
+          const map_name = document.evaluate('./ancestor::map/@name', el, null, XPathResult.STRING_TYPE, null).stringValue;
+          el = document.querySelector(`img[usemap='#${map_name}']`);
+          if (!el){
+          return false;
+          }
+        }
+        var forced_visible = false;
+        while (el) {
+          const style = window.getComputedStyle(el);
+          if (style.visibility == 'visible')
+            forced_visible = true;
+          if ((style.display == 'none') ||
+              ((style.visibility == 'hidden') && !forced_visible) ||
+              (parseFloat(style.opacity) == 0)) {
+            return false;
+          }
+          var parent = el.parentElement;
+          if (parent && (parent.tagName == 'DETAILS') && !parent.open && (el.tagName != 'SUMMARY')) {
+            return false;
+          }
+          el = parent;
+        }
+        return true;
+      }
+      JAVASCRIPT
+
+      # Capybara passes `uses_visibility` when it is going to ask each element whether it is visible. All the answers come
+      # in one message here and go in `initial_cache`, as in Capybara's Selenium driver.
+      def self.build_all(driver, internal_logger, page, elements, uses_visibility: false, **_options)
+        visibilities = uses_visibility ? visibilities_of(elements) : []
+        elements.each_with_index.map do |element, index|
+          new(driver, internal_logger, page, element, { visible: visibilities[index] }.compact)
+        end
+      end
+
+      def self.visibilities_of(elements)
+        return [] if elements.empty?
+
+        elements.first.evaluate(<<~JAVASCRIPT, arg: elements)
+        (_, elements) => {
+          const isVisible = #{VISIBLE_SCRIPT};
+          return elements.map(el => el.isConnected ? isVisible(el) : null);
+        }
+        JAVASCRIPT
+      rescue ::Playwright::Error
+        # The page changed after the query. The next read of an element raises the right error.
+        []
+      end
+      private_class_method :visibilities_of
+
+      def initialize(driver, internal_logger, page, element, initial_cache = {})
+        super(driver, element, initial_cache)
         @internal_logger = internal_logger
         @page = page
         @element = element
@@ -82,8 +136,24 @@ module Capybara
         # Playwright checks the staled state only when
         # actionable methods. (click, select_option, hover, ...)
         # Capybara expects stale checking also when getting inner text, and so on.
-        @element.enabled?
+        evaluate_unless_stale('() => true')
 
+        raise_stale_reference_error(&block)
+      end
+
+      # Checks and reads in one message to the browser, so the element can't leave the page between the two.
+      private def evaluate_unless_stale(js)
+        raise_stale_reference_error {
+          @element.evaluate(<<~JAVASCRIPT)
+          (el) => {
+            if (!el.isConnected) throw new Error('Element is not attached to the DOM');
+            return (#{js})(el);
+          }
+          JAVASCRIPT
+        }
+      end
+
+      private def raise_stale_reference_error(&block)
         block.call
       rescue ::Playwright::Error => err
         case err.message
@@ -121,25 +191,24 @@ module Capybara
       end
 
       def visible_text
-        assert_element_not_stale {
-          return '' unless visible?
-
-          text = @element.evaluate(<<~JAVASCRIPT)
-            function(el){
-              if (el.nodeName == 'TEXTAREA'){
-                return el.textContent;
-              } else if (el instanceof SVGElement) {
-                return el.textContent;
-              } else {
-                return el.innerText;
-              }
+        text = evaluate_unless_stale(<<~JAVASCRIPT)
+          function(el){
+            const isVisible = #{VISIBLE_SCRIPT};
+            if (!isVisible(el)) {
+              return '';
+            } else if (el.nodeName == 'TEXTAREA'){
+              return el.textContent;
+            } else if (el instanceof SVGElement) {
+              return el.textContent;
+            } else {
+              return el.innerText;
             }
-          JAVASCRIPT
-          text.to_s.scrub.gsub(/\A[[:space:]&&[^\u00a0]]+/, '')
-              .gsub(/[[:space:]&&[^\u00a0]]+\z/, '')
-              .gsub(/\n+/, "\n")
-              .tr("\u00a0", ' ')
-        }
+          }
+        JAVASCRIPT
+        text.to_s.scrub.gsub(/\A[[:space:]&&[^\u00a0]]+/, '')
+            .gsub(/[[:space:]&&[^\u00a0]]+\z/, '')
+            .gsub(/\n+/, "\n")
+            .tr("\u00a0", ' ')
       end
 
       def [](name)
@@ -799,37 +868,7 @@ module Capybara
       end
 
       def visible?
-        assert_element_not_stale {
-          # if an area element, check visibility of relevant image
-          @element.evaluate(<<~JAVASCRIPT)
-          function(el) {
-            if (el.tagName == 'AREA'){
-              const map_name = document.evaluate('./ancestor::map/@name', el, null, XPathResult.STRING_TYPE, null).stringValue;
-              el = document.querySelector(`img[usemap='#${map_name}']`);
-              if (!el){
-              return false;
-              }
-            }
-            var forced_visible = false;
-            while (el) {
-              const style = window.getComputedStyle(el);
-              if (style.visibility == 'visible')
-                forced_visible = true;
-              if ((style.display == 'none') ||
-                  ((style.visibility == 'hidden') && !forced_visible) ||
-                  (parseFloat(style.opacity) == 0)) {
-                return false;
-              }
-              var parent = el.parentElement;
-              if (parent && (parent.tagName == 'DETAILS') && !parent.open && (el.tagName != 'SUMMARY')) {
-                return false;
-              }
-              el = parent;
-            }
-            return true;
-          }
-          JAVASCRIPT
-        }
+        evaluate_unless_stale(VISIBLE_SCRIPT)
       end
 
       def obscured?
@@ -941,17 +980,13 @@ module Capybara
 
       def find_xpath(query, **options)
         assert_element_not_stale {
-          @element.query_selector_all("xpath=#{query}").map do |el|
-            Node.new(@driver, @internal_logger, @page, el)
-          end
+          Node.build_all(@driver, @internal_logger, @page, @element.query_selector_all("xpath=#{query}"), **options)
         }
       end
 
       def find_css(query, **options)
         assert_element_not_stale {
-          @element.query_selector_all(query).map do |el|
-            Node.new(@driver, @internal_logger, @page, el)
-          end
+          Node.build_all(@driver, @internal_logger, @page, @element.query_selector_all(query), **options)
         }
       end
     end

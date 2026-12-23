@@ -96,17 +96,15 @@ module Capybara
 
       def find_xpath(query, **options)
         assert_page_alive {
-          @playwright_page.capybara_current_frame.query_selector_all("xpath=#{query}").map do |el|
-            Node.new(@driver, @internal_logger, @playwright_page, el)
-          end
+          elements = @playwright_page.capybara_current_frame.query_selector_all("xpath=#{query}")
+          Node.build_all(@driver, @internal_logger, @playwright_page, elements, **options)
         }
       end
 
       def find_css(query, **options)
         assert_page_alive {
-          @playwright_page.capybara_current_frame.query_selector_all(query).map do |el|
-            Node.new(@driver, @internal_logger, @playwright_page, el)
-          end
+          elements = @playwright_page.capybara_current_frame.query_selector_all(query)
+          Node.build_all(@driver, @internal_logger, @playwright_page, elements, **options)
         }
       end
 
